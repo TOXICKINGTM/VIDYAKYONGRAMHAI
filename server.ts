@@ -872,6 +872,44 @@ async function fetchVidyagramWith401Retry(
   return res;
 }
 
+async function resolvePeerPlaybackStream(
+  courseId: string,
+  videoId: string,
+  excludeSessionId: string
+): Promise<{ streamUrl: string; title?: string; expiresAt?: string } | null> {
+  const candidates = findActiveBatchMemberSessions(courseId, excludeSessionId);
+  for (const peerSession of candidates) {
+    try {
+      if (peerSession.token && isTokenNearExpiry(peerSession.token)) {
+        await tryRefreshSessionToken(peerSession, true);
+      }
+      const peerRes = await fetchVidyagramWith401Retry(
+        peerSession,
+        `${VIDYAGRAM_API_BASE}/classes/${encodeURIComponent(videoId)}/playback`,
+        (headers) => ({ headers }),
+        { timeoutMs: 10000, maxRetries: 1, label: 'vidyagram/playback_batch_peer', logTextBody: false }
+      );
+      if (!peerRes.ok) continue;
+      const peerJson = (await peerRes.json().catch(() => null)) as {
+        msg?: string;
+        message?: string;
+        url?: string;
+        data?: { url?: string; expiresAt?: string; title?: string };
+      } | null;
+      const peerMsg = String(peerJson?.msg || peerJson?.message || '').toLowerCase();
+      const peerUrl = String(peerJson?.data?.url || peerJson?.url || '').trim();
+      if (peerUrl && !/no successful order|not enrolled|forbidden|access denied/i.test(peerMsg)) {
+        return {
+          streamUrl: peerUrl,
+          title: peerJson?.data?.title,
+          expiresAt: peerJson?.data?.expiresAt
+        };
+      }
+    } catch {}
+  }
+  return null;
+}
+
 const SENSITIVE_PARAM_RE = /^(token|token_path|key|api_key|apikey|auth|authorization|secret|sig|signature|hdnts|policy|key-pair-id|expires|password|otp)$/i;
 const SENSITIVE_HEADER_RE = /^(authorization|x-auth-token|cookie|set-cookie|x-api-key|proxy-authorization)$/i;
 
@@ -1954,20 +1992,22 @@ app.get(['/api/video_details', '/get/fetchVideoDetailsById'], async (req: Reques
     }
 
     let streamUrl = String(j?.data?.url || j?.url || '').trim();
-    if ((!upstream.ok || !streamUrl) && !resolvedDirectUrl) {
-      for (const peerSession of findActiveBatchMemberSessions(courseId, session.sessionId)) {
-        try {
-          const peerRes = await fetchVidyagramWith401Retry(peerSession, `${VIDYAGRAM_API_BASE}/classes/${encodeURIComponent(videoId)}/playback`, (headers) => ({ headers }), { timeoutMs: 10000, maxRetries: 1, label: 'vidyagram/playback_batch_peer', logTextBody: false });
-          if (!peerRes.ok) continue;
-          const peerJson = (await peerRes.json().catch(() => null)) as typeof j;
-          const peerUrl = String(peerJson?.data?.url || peerJson?.url || '').trim();
-          if (peerUrl) {
-            upstream = peerRes;
-            j = peerJson;
-            streamUrl = peerUrl;
-            break;
+    const upstreamMsg = String(j?.msg || j?.message || '').toLowerCase();
+    const orderBlocked = /no successful order|not enrolled|forbidden|access denied|purchase/i.test(upstreamMsg);
+
+    if ((!upstream.ok || !streamUrl || orderBlocked) && !resolvedDirectUrl) {
+      const peerHit = await resolvePeerPlaybackStream(courseId, videoId, session.sessionId);
+      if (peerHit?.streamUrl) {
+        streamUrl = peerHit.streamUrl;
+        j = {
+          ...(j || {}),
+          data: {
+            ...(j?.data || {}),
+            url: peerHit.streamUrl,
+            title: peerHit.title || j?.data?.title,
+            expiresAt: peerHit.expiresAt || j?.data?.expiresAt
           }
-        } catch {}
+        };
       }
     }
 
